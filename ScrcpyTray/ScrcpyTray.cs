@@ -4,7 +4,7 @@ using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Text.RegularExpressions;
-using System.Threading;
+using Microsoft.VisualBasic.ApplicationServices;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using System.Web.Script.Serialization;
@@ -394,20 +394,29 @@ class ScrcpyTray : Form
             if(!IsDisposed)Sync();
         }
     }
-    [STAThread] static void Main(string[] args)
+    sealed class TrayApp : WindowsFormsApplicationBase
     {
-        bool first;
-        using(var lockObj=new Mutex(true,@"Local\ScrcpyReconnectTray.v1",out first))
+        public TrayApp()
         {
-            if(!first)
-            {
-                MessageBox.Show("重连助手已运行，请从托盘打开。");
-                return;
-            }
-            Application.EnableVisualStyles();
-            Application.SetCompatibleTextRenderingDefault(false);
-            bool hidden=args.Contains("--tray");
-            Application.Run(new ScrcpyTray(hidden,!hidden && args.Length==1?args[0]:null));
+            IsSingleInstance = true;
+            EnableVisualStyles = true;
         }
+
+        protected override void OnCreateMainForm()
+        {
+            bool hidden = CommandLineArgs.Contains("--tray");
+            MainForm = new ScrcpyTray(hidden, !hidden && CommandLineArgs.Count == 1 ? CommandLineArgs[0] : null);
+        }
+
+        protected override void OnStartupNextInstance(StartupNextInstanceEventArgs e)
+        {
+            ((ScrcpyTray)MainForm).Restore();
+        }
+    }
+
+    [STAThread]
+    static void Main(string[] args)
+    {
+        new TrayApp().Run(args);
     }
 }

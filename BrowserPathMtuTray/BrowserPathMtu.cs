@@ -276,7 +276,6 @@ class App : WindowsFormsApplicationBase
     {
         var w = (MainWindow)MainForm;
         w.Restore();
-        w.RefreshPaths();
     }
 
     [STAThread]

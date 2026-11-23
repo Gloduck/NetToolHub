@@ -4,7 +4,7 @@ using System.Drawing;
 using System.IO;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
-using System.Threading;
+using Microsoft.VisualBasic.ApplicationServices;
 using Timer = System.Windows.Forms.Timer;
 
 namespace RemovePowerAutoShutdown
@@ -212,21 +212,29 @@ namespace RemovePowerAutoShutdown
             catch (Exception ex) { MessageBox.Show("关机失败：" + ex.Message); }
         }
 
+        sealed class TrayApp : WindowsFormsApplicationBase
+        {
+            public TrayApp()
+            {
+                IsSingleInstance = true;
+                EnableVisualStyles = true;
+            }
+
+            protected override void OnCreateMainForm()
+            {
+                MainForm = new PanelForm(CommandLineArgs.Contains("--tray"));
+            }
+
+            protected override void OnStartupNextInstance(StartupNextInstanceEventArgs e)
+            {
+                ((PanelForm)MainForm).OpenPanel();
+            }
+        }
+
         [STAThread]
         static void Main(string[] args)
         {
-            bool first;
-            using (var mutex = new Mutex(true, @"Local\NetToolHub.RemovePowerAutoShutdown", out first))
-            {
-                if (!first)
-                {
-                    MessageBox.Show("程序已运行，请从托盘打开面板。");
-                    return;
-                }
-                Application.EnableVisualStyles();
-                Application.SetCompatibleTextRenderingDefault(false);
-                Application.Run(new PanelForm(Array.IndexOf(args, "--tray") >= 0));
-            }
+            new TrayApp().Run(args);
         }
     }
 }
