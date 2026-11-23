@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using Microsoft.VisualBasic.ApplicationServices;
 using System.Threading.Tasks;
@@ -18,6 +19,9 @@ class ScrcpyTray : Form
     readonly TextBox pathDisplay = new TextBox();
     readonly Button browse = new Button { FlatStyle = FlatStyle.System }, resetPath = new Button { FlatStyle = FlatStyle.System };
     static readonly string LocalScrcpy = Path.Combine(Dir, "scrcpy.exe");
+    Settings config = new Settings();
+    readonly MoveCallback moveCallback;
+    IntPtr moveHook;
     string customPath;
     string ScrcpyPath { get { return customPath ?? LocalScrcpy; } }
     readonly CheckBox startup = new CheckBox();
@@ -88,7 +92,7 @@ class ScrcpyTray : Form
         resetPath.Click += delegate { SetToolPath(null); };
         status.SetBounds(16,308,412,44);
         Controls.Add(status);
-        Settings config = new Settings();
+        moveCallback = Moved;
         string configError = null;
         try
         {
@@ -203,6 +207,7 @@ class ScrcpyTray : Form
         };
         FormClosed+=delegate
         {
+            StopWindowHook();
             timer.Dispose();
             tray.Dispose();
         };
@@ -220,8 +225,96 @@ class ScrcpyTray : Form
         status.Text=configError ?? "选择连接模式后点击开始监控。最小化或关闭窗口会收起到托盘。";
         Sync();
     }
+    public class WindowGeometry
+    {
+        public int x { get; set; }
+        public int y { get; set; }
+        public int width { get; set; }
+        public int height { get; set; }
+    }
+
+    const uint MoveSizeEnd = 0x000B;
+    delegate void MoveCallback(IntPtr hook, uint evt, IntPtr hwnd, int obj, int child, uint thread, uint time);
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct Rect
+    {
+        public int left, top, right, bottom;
+    }
+
+    [DllImport("user32.dll")]
+    static extern IntPtr SetWinEventHook(uint min, uint max, IntPtr module, MoveCallback callback, uint pid, uint thread, uint flags);
+    [DllImport("user32.dll")]
+    static extern bool UnhookWinEvent(IntPtr hook);
+    [DllImport("user32.dll")]
+    static extern bool IsIconic(IntPtr hwnd);
+    [DllImport("user32.dll")]
+    static extern bool IsZoomed(IntPtr hwnd);
+    [DllImport("user32.dll")]
+    static extern bool GetClientRect(IntPtr hwnd, out Rect rect);
+    [DllImport("user32.dll")]
+    static extern bool ClientToScreen(IntPtr hwnd, ref Point point);
+    [DllImport("user32.dll")]
+    static extern IntPtr MonitorFromPoint(Point point, uint flags);
+    [DllImport("user32.dll")]
+    static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+
+    static string WindowArguments(WindowGeometry w)
+    {
+        if (w == null || w.width <= 0 || w.height <= 0 || w.width > 65535 || w.height > 65535)
+            return "";
+        string size = " --window-width=" + w.width + " --window-height=" + w.height;
+        // 屏幕已拔掉或坐标超出 scrcpy 参数范围时，让 scrcpy 自行定位。
+        if (w.x <= short.MinValue || w.x > short.MaxValue || w.y <= short.MinValue || w.y > short.MaxValue ||
+            MonitorFromPoint(new Point(w.x + Math.Min(w.width / 2, 32), w.y + 1), 0) == IntPtr.Zero)
+            return size;
+        return size + " --window-x=" + w.x + " --window-y=" + w.y;
+    }
+
+    void Moved(IntPtr hook, uint evt, IntPtr hwnd, int obj, int child, uint thread, uint time)
+    {
+        if (hook != moveHook || hwnd == IntPtr.Zero || IsIconic(hwnd) || IsZoomed(hwnd))
+            return;
+        Rect rect;
+        Point origin = Point.Empty;
+        // 按投屏客户区的实际像素保存，避免标题栏和 DPI 缩放导致反复恢复时偏移。
+        IntPtr oldContext = SetThreadDpiAwarenessContext(new IntPtr(-3));
+        try
+        {
+            if (!GetClientRect(hwnd, out rect) || !ClientToScreen(hwnd, ref origin) || rect.right <= 0 || rect.bottom <= 0)
+                return;
+        }
+        finally
+        {
+            if (oldContext != IntPtr.Zero)
+                SetThreadDpiAwarenessContext(oldContext);
+        }
+        var old = config.window;
+        if (old != null && old.x == origin.X && old.y == origin.Y && old.width == rect.right && old.height == rect.bottom)
+            return;
+        config.window = new WindowGeometry { x = origin.X, y = origin.Y, width = rect.right, height = rect.bottom };
+        try
+        {
+            SaveConfig(config);
+        }
+        catch (Exception e)
+        {
+            config.window = old;
+            status.Text = "无法保存投屏窗口：" + e.Message;
+        }
+    }
+
+    void StopWindowHook()
+    {
+        if (moveHook == IntPtr.Zero)
+            return;
+        UnhookWinEvent(moveHook);
+        moveHook = IntPtr.Zero;
+    }
+
     public class Settings
     {
+        public WindowGeometry window { get; set; }
         public string scrcpypath { get; set; }
         public string mode { get; set; }
         public string target { get; set; }
@@ -239,13 +332,15 @@ class ScrcpyTray : Form
 
     static void SaveConfig(Settings config)
     {
-        if (!File.Exists(ConfigPath) && config.mode == "USB" && config.target == "" && config.scrcpypath == null)
+        if (!File.Exists(ConfigPath) && config.mode == "USB" && config.target == "" && config.scrcpypath == null && config.window == null)
             return;
-        var values = new System.Collections.Generic.Dictionary<string, string>();
+        var values = new System.Collections.Generic.Dictionary<string, object>();
         values["mode"] = config.mode;
         values["target"] = config.target;
         if (config.scrcpypath != null)
             values["scrcpypath"] = config.scrcpypath;
+        if (config.window != null)
+            values["window"] = config.window;
         string json = new JavaScriptSerializer().Serialize(values);
         if (!File.Exists(ConfigPath) || File.ReadAllText(ConfigPath) != json)
             File.WriteAllText(ConfigPath, json);
@@ -296,12 +391,15 @@ class ScrcpyTray : Form
         }
         try
         {
-            SaveConfig(new Settings
+            var next = new Settings
             {
+                window = config.window,
                 scrcpypath = customPath,
                 mode = mode.SelectedIndex == 1 ? "Remote" : "USB",
                 target = target.Text.Trim()
-            });
+            };
+            SaveConfig(next);
+            config = next;
         }
         catch (Exception e)
         {
@@ -371,10 +469,13 @@ class ScrcpyTray : Form
             string serial=list.Split('\n').Select(l=>Regex.Match(l,@"^([^\s""\x00-\x1f]+)\s+device\s*$")).Where(m=>m.Success).Select(m=>m.Groups[1].Value).FirstOrDefault(v=>selected==""||v.Equals(selected,StringComparison.OrdinalIgnoreCase));
             if(serial!=null)
             {
-                using(Process.Start(Tool("scrcpy.exe","-s \""+serial+"\"")))
+                string args = "-s \"" + serial + "\"" + WindowArguments(config.window);
+                StopWindowHook();
+                using (var process = Process.Start(Tool("scrcpy.exe", args)))
                 {
+                    moveHook = SetWinEventHook(MoveSizeEnd, MoveSizeEnd, IntPtr.Zero, moveCallback, (uint)process.Id, 0, 0);
                 }
-                status.Text="已启动投屏："+serial;
+                status.Text = moveHook == IntPtr.Zero ? "已启动投屏，但未能监听窗口调整。" : "已启动投屏：" + serial;
             }
             else if(selected!="")
             {
