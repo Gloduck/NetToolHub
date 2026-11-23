@@ -1,0 +1,10 @@
+env.ini
+env.txt
+.env
+.env.*
+*.exe
+*.pdb
+bin/
+obj/
+.vs/
+ScrcpyTray.json
