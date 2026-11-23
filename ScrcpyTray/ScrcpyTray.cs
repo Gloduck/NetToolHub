@@ -14,9 +14,9 @@ class ScrcpyTray : Form
     static readonly string Dir = AppDomain.CurrentDomain.BaseDirectory;
     readonly ComboBox mode = new ComboBox();
     readonly TextBox target = new TextBox(), pairing = new TextBox(), pin = new TextBox();
-    readonly Button pair = new Button(), toggle = new Button();
+    readonly Button pair = new Button { FlatStyle = FlatStyle.System }, toggle = new Button { FlatStyle = FlatStyle.System };
     readonly TextBox pathDisplay = new TextBox();
-    readonly Button browse = new Button(), resetPath = new Button();
+    readonly Button browse = new Button { FlatStyle = FlatStyle.System }, resetPath = new Button { FlatStyle = FlatStyle.System };
     static readonly string LocalScrcpy = Path.Combine(Dir, "scrcpy.exe");
     string customPath;
     string ScrcpyPath { get { return customPath ?? LocalScrcpy; } }

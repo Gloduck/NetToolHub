@@ -62,7 +62,7 @@ namespace RemovePowerAutoShutdown
             layout.Controls.Add(new Label { Text = "关机倒计时（秒）", AutoSize = true }, 0, 2);
             layout.Controls.Add(delay, 1, 2);
             layout.Controls.Add(startup, 0, 3);
-            var save = new Button { Text = "保存并监控", AutoSize = true };
+            var save = new Button { FlatStyle = FlatStyle.System, Text = "保存并监控", AutoSize = true };
             save.Click += delegate { Save(); };
             layout.Controls.Add(status, 0, 4);
             layout.Controls.Add(save, 1, 4);
@@ -164,8 +164,8 @@ namespace RemovePowerAutoShutdown
             var layout = new FlowLayoutPanel { AutoSize = true, Padding = new Padding(14), FlowDirection = FlowDirection.TopDown, WrapContents = false };
             remaining = new Label { AutoSize = true };
             var buttons = new FlowLayoutPanel { AutoSize = true };
-            var cancel = new Button { Text = "暂不关机", AutoSize = true };
-            var now = new Button { Text = "立即关机", AutoSize = true };
+            var cancel = new Button { FlatStyle = FlatStyle.System, Text = "暂不关机", AutoSize = true };
+            var now = new Button { FlatStyle = FlatStyle.System, Text = "立即关机", AutoSize = true };
             cancel.Click += delegate { CancelCountdown(); };
             now.Click += delegate { Shutdown(); };
             buttons.Controls.Add(cancel);
