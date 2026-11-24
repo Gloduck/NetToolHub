@@ -70,7 +70,6 @@ class Probe
                 return found.OrderBy(x => x.Key)
                     .Select(x => x.Value)
                     .Distinct()
-                    .Take(8)
                     .ToList();
             }
             finally
@@ -82,43 +81,59 @@ class Probe
         throw new System.ComponentModel.Win32Exception((int)rc);
     }
 
-    public static string Run()
+    static int next;
+
+    public static string Run(bool manual)
     {
         var ips = Targets();
         if (ips.Count == 0)
             return "未发现浏览器 IPv4 HTTPS 连接，本轮未发包。";
 
-        int fragment = 0, reply = 0, other = 0;
-        foreach (var ip in ips)
+        int total = ips.Count;
+        if (!manual && total > 8)
+        {
+            int start = next % total;
+            ips = ips.Skip(start).Concat(ips.Take(start)).Take(8).ToList();
+            next = (start + 8) % total;
+        }
+
+        var lines = new string[ips.Count];
+        Parallel.For(0, ips.Count, new ParallelOptions { MaxDegreeOfParallelism = 4 }, i =>
+        {
             using (var ping = new Ping())
             {
-                foreach (int n in new[] { 1472, 1464 })
-                    try
-                    {
-                        var s = ping.Send(ip, 700, new byte[n], new PingOptions(128, true)).Status;
-                        if (s == IPStatus.PacketTooBig)
-                            fragment++;
-                        else if (s == IPStatus.Success)
-                            reply++;
-                        else
-                            other++;
-                    }
-                    catch (PingException)
-                    {
-                        other++;
-                    }
+                lines[i] = ips[i] + "    1500: " + Send(ping, ips[i], 1472)
+                    + "    1492: " + Send(ping, ips[i], 1464);
             }
+        });
+        return string.Format("已探测 {0}/{1} 个目标（IPv4 包长含头部）", ips.Count, total)
+            + Environment.NewLine + string.Join(Environment.NewLine, lines);
+    }
 
-        return string.Format(
-            "目标 {0} 个：需要分片 {1} 次，收到回显 {2} 次，其他或超时 {3} 次。",
-            ips.Count, fragment, reply, other);
+    static string Send(Ping ping, IPAddress ip, int payload)
+    {
+        try
+        {
+            var status = ping.Send(ip, 700, new byte[payload], new PingOptions(128, true)).Status;
+            switch (status)
+            {
+                case IPStatus.PacketTooBig: return "需要分片";
+                case IPStatus.Success: return "收到回复";
+                case IPStatus.TimedOut: return "超时";
+                default: return status.ToString();
+            }
+        }
+        catch (PingException ex)
+        {
+            return ex.GetBaseException().Message;
+        }
     }
 }
 
 class MainWindow : Form
 {
     readonly NotifyIcon tray = new NotifyIcon();
-    readonly Label status = new Label();
+    readonly TextBox status = new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical };
     readonly CheckBox startup = new CheckBox();
     readonly Button run = new Button();
     readonly Timer timer = new Timer();
@@ -129,25 +144,25 @@ class MainWindow : Form
     public MainWindow(bool background)
     {
         Text = "浏览器 MTU 助手";
-        ClientSize = new Size(480, 152);
+        ClientSize = new Size(480, 322);
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         Icon = SystemIcons.Application;
 
-        status.SetBounds(16, 14, 448, 48);
+        status.SetBounds(16, 14, 448, 218);
         run.Text = "立即刷新";
         run.FlatStyle = FlatStyle.System;
-        run.SetBounds(16, 72, 100, 30);
-        run.Click += (s, e) => RefreshPaths();
+        run.SetBounds(16, 242, 100, 30);
+        run.Click += (s, e) => RefreshPaths(true);
         startup.Text = "开机自启";
-        startup.SetBounds(136, 72, 280, 30);
+        startup.SetBounds(136, 242, 280, 30);
         Controls.AddRange(new Control[] { status, run, startup });
         var note = new Label
         {
             Text = "运行期间每 5 分钟刷新一次；关闭窗口收起到托盘。",
             AutoSize = true,
             Left = 16,
-            Top = 119
+            Top = 289
         };
         Controls.Add(note);
 
@@ -234,7 +249,7 @@ class MainWindow : Form
         Activate();
     }
 
-    public async void RefreshPaths()
+    public async void RefreshPaths(bool manual = false)
     {
         if (busy)
             return;
@@ -245,7 +260,7 @@ class MainWindow : Form
         try
         {
             status.Text = DateTime.Now.ToString("HH:mm:ss") + "  "
-                + await Task.Run((Func<string>)Probe.Run);
+                + await Task.Run(() => Probe.Run(manual));
         }
         catch (Exception ex)
         {
