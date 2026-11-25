@@ -81,33 +81,163 @@ class Probe
         throw new System.ComponentModel.Win32Exception((int)rc);
     }
 
-    static int next;
+    // Windows MIB_IPPATH_ROW：SOCKADDR_INET 占 28 字节，接口 LUID 按 8 字节对齐。
+    [StructLayout(LayoutKind.Explicit, Size = 28)]
+    struct Address { [FieldOffset(4)] public uint Ip; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct PathRow
+    {
+        public Address Source, Destination;
+        public ulong Luid;
+        public uint Index;
+        public Address Hop;
+        public uint Mtu, Mean, Deviation, Last;
+        public byte Reachable;
+        public ulong Transmit, Receive;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct PathTable { public uint Count; public PathRow First; }
+
+    [DllImport("iphlpapi.dll")]
+    static extern uint GetIpPathTable(ushort family, out IntPtr table);
+    [DllImport("iphlpapi.dll")]
+    static extern void FreeMibTable(IntPtr table);
+    [DllImport("iphlpapi.dll")]
+    static extern uint GetBestInterface(uint address, out uint index);
+
+    static ulong Key(uint index, uint ip) { return ((ulong)index << 32) | ip; }
+
+    public static Dictionary<ulong, uint> Snapshot()
+    {
+        IntPtr table;
+        uint rc = GetIpPathTable(2, out table);
+        if (rc != 0) throw new System.ComponentModel.Win32Exception((int)rc);
+        try
+        {
+            var result = new Dictionary<ulong, uint>();
+            int count = Marshal.ReadInt32(table);
+            int start = Marshal.OffsetOf(typeof(PathTable), "First").ToInt32();
+            int stride = Marshal.SizeOf(typeof(PathRow));
+            for (int i = 0; i < count; i++)
+            {
+                var ptr = IntPtr.Add(table, start + stride * i);
+                var row = (PathRow)Marshal.PtrToStructure(ptr, typeof(PathRow));
+                ulong key = Key(row.Index, row.Destination.Ip);
+                uint old;
+                result[key] = result.TryGetValue(key, out old) && old != row.Mtu ? 0 : row.Mtu;
+            }
+            return result;
+        }
+        finally { FreeMibTable(table); }
+    }
+
+    class PathState
+    {
+        public IPAddress Ip;
+        public ulong Key;
+        public long Seen;
+        public uint Mtu;
+    }
+
+    static readonly Stopwatch clock = Stopwatch.StartNew();
+    static readonly Dictionary<ulong, PathState> known = new Dictionary<ulong, PathState>();
+    static readonly Dictionary<ulong, long> lastProbe = new Dictionary<ulong, long>();
+    static HashSet<ulong> previous = new HashSet<ulong>();
+    static int generation, lastGeneration;
+
+    static Probe()
+    {
+        NetworkChange.NetworkAddressChanged += (s, e) => System.Threading.Interlocked.Increment(ref generation);
+    }
+
+    static string Show(uint mtu) { return mtu == 0 ? "无明确记录" : mtu.ToString(); }
 
     public static string Run(bool manual)
     {
-        var ips = Targets();
-        if (ips.Count == 0)
-            return "未发现浏览器 IPv4 HTTPS 连接，本轮未发包。";
-
-        int total = ips.Count;
-        if (!manual && total > 8)
+        int version = System.Threading.Volatile.Read(ref generation);
+        if (version != lastGeneration)
         {
-            int start = next % total;
-            ips = ips.Skip(start).Concat(ips.Take(start)).Take(8).ToList();
-            next = (start + 8) % total;
+            known.Clear();
+            previous.Clear();
+            lastProbe.Clear();
+            lastGeneration = version;
         }
+        long now = clock.ElapsedMilliseconds;
+        foreach (var key in known.Where(x => now - x.Value.Seen >= 1800000).Select(x => x.Key).ToArray())
+            known.Remove(key);
 
-        var lines = new string[ips.Count];
-        Parallel.For(0, ips.Count, new ParallelOptions { MaxDegreeOfParallelism = 4 }, i =>
+        var active = new HashSet<IPAddress>(Targets());
+        var before = Snapshot();
+        var current = new HashSet<ulong>();
+        var candidates = new List<PathState>();
+        var reason = new Dictionary<ulong, string>();
+        foreach (var ip in active.Concat(known.Values.Select(p => p.Ip)).Distinct())
+        {
+            uint addr = BitConverter.ToUInt32(ip.GetAddressBytes(), 0), index;
+            if (GetBestInterface(addr, out index) != 0) continue;
+            ulong key = Key(index, addr);
+            PathState p;
+            bool learned = known.TryGetValue(key, out p);
+            bool live = active.Contains(ip);
+            if (!live && (!learned || manual)) continue;
+            if (!learned) p = new PathState { Ip = ip, Key = key };
+            if (live)
+            {
+                current.Add(key);
+                p.Seen = now;
+            }
+            uint mtu;
+            before.TryGetValue(key, out mtu);
+            long last;
+            bool attempted = lastProbe.TryGetValue(key, out last);
+            if (!manual)
+            {
+                if (attempted && now - last < 60000) continue;
+                if (learned && mtu > 0 && mtu <= p.Mtu) continue;
+                if (!learned && attempted && previous.Contains(key)) continue;
+            }
+            reason[key] = manual ? "手动" : learned ? "缓存缺失或升高" : "新连接";
+            candidates.Add(p);
+        }
+        var batch = candidates.OrderBy(p => previous.Contains(p.Key) ? 1 : 0)
+            .Take(manual ? int.MaxValue : 8).ToList();
+        previous = current;
+        foreach (var key in lastProbe.Where(x => !current.Contains(x.Key) && now - x.Value >= 60000).Select(x => x.Key).ToArray())
+            lastProbe.Remove(key);
+        if (batch.Count == 0) return manual ? "当前没有可探测的浏览器目标。" : null;
+
+        var large = new string[batch.Count];
+        var small = new string[batch.Count];
+        Parallel.For(0, batch.Count, new ParallelOptions { MaxDegreeOfParallelism = 4 }, i =>
         {
             using (var ping = new Ping())
             {
-                lines[i] = ips[i] + "    1500: " + Send(ping, ips[i], 1472)
-                    + "    1492: " + Send(ping, ips[i], 1464);
+                large[i] = Send(ping, batch[i].Ip, 1472);
+                small[i] = Send(ping, batch[i].Ip, 1464);
             }
         });
-        return string.Format("已探测 {0}/{1} 个目标（IPv4 包长含头部）", ips.Count, total)
-            + Environment.NewLine + string.Join(Environment.NewLine, lines);
+        var after = Snapshot();
+        var lines = new List<string>();
+        for (int i = 0; i < batch.Count; i++)
+        {
+            var p = batch[i];
+            uint a, b;
+            before.TryGetValue(p.Key, out a);
+            after.TryGetValue(p.Key, out b);
+            lastProbe[p.Key] = clock.ElapsedMilliseconds;
+            if (large[i] == "需要分片" && b > 0 && b < 1500)
+            {
+                p.Mtu = b;
+                if (!known.ContainsKey(p.Key) && known.Count >= 128)
+                    known.Remove(known.OrderBy(x => x.Value.Seen).First().Key);
+                known[p.Key] = p;
+            }
+            lines.Add(string.Format("{0} {1}  {2} → {3}；1500: {4}，1492: {5}",
+                reason[p.Key], p.Ip, Show(a), Show(b), large[i], small[i]));
+        }
+        return string.Join(Environment.NewLine, lines);
     }
 
     static string Send(Ping ping, IPAddress ip, int payload)
@@ -159,7 +289,7 @@ class MainWindow : Form
         Controls.AddRange(new Control[] { status, run, startup });
         var note = new Label
         {
-            Text = "运行期间每 5 分钟刷新一次；关闭窗口收起到托盘。",
+            Text = "每 5 秒检查连接，按需探测；关闭窗口收起到托盘。",
             AutoSize = true,
             Left = 16,
             Top = 289
@@ -231,7 +361,7 @@ class MainWindow : Form
             menu.Dispose();
         };
 
-        timer.Interval = 300000;
+        timer.Interval = 5000;
         timer.Tick += (s, e) => RefreshPaths();
         Shown += (s, e) =>
         {
@@ -256,11 +386,12 @@ class MainWindow : Form
 
         busy = true;
         run.Enabled = false;
-        status.Text = "正在探测浏览器连接…";
+        if (manual) status.Text = "正在探测浏览器连接…";
         try
         {
-            status.Text = DateTime.Now.ToString("HH:mm:ss") + "  "
-                + await Task.Run(() => Probe.Run(manual));
+            string report =
+                await Task.Run(() => Probe.Run(manual));
+            if (report != null) status.Text = DateTime.Now.ToString("HH:mm:ss") + Environment.NewLine + report;
         }
         catch (Exception ex)
         {
@@ -301,6 +432,7 @@ class App : WindowsFormsApplicationBase
             using (var w = new MainWindow(false))
             {
                 Probe.Targets();
+                Probe.Snapshot();
                 w.Dispose();
             }
             return 0;
