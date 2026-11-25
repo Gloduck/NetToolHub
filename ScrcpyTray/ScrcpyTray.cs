@@ -24,6 +24,7 @@ class ScrcpyTray : Form
     IntPtr moveHook;
     string customPath;
     string ScrcpyPath { get { return customPath ?? LocalScrcpy; } }
+    readonly CheckBox screenOff = new CheckBox();
     readonly CheckBox startup = new CheckBox();
     readonly Label status = new Label();
     readonly NotifyIcon tray = new NotifyIcon();
@@ -48,7 +49,7 @@ class ScrcpyTray : Form
     {
         Text="scrcpy 重连助手";
         Icon=SystemIcons.Application;
-        ClientSize=new Size(450,358);
+        ClientSize=new Size(450,394);
         FormBorderStyle=FormBorderStyle.FixedDialog;
         MaximizeBox=false;
         StartPosition=FormStartPosition.CenterScreen;
@@ -90,7 +91,9 @@ class ScrcpyTray : Form
             }
         };
         resetPath.Click += delegate { SetToolPath(null); };
-        status.SetBounds(16,308,412,44);
+        screenOff.Text = "投屏时关闭手机屏幕";
+        Row("", screenOff, 304);
+        status.SetBounds(16,344,412,44);
         Controls.Add(status);
         moveCallback = Moved;
         string configError = null;
@@ -104,6 +107,7 @@ class ScrcpyTray : Form
         {
             configError = "无法读取或创建配置：" + e.Message;
         }
+        screenOff.Checked = config.screenoff;
         SetToolPath(config.scrcpypath);
         target.Text = address ?? config.target;
         mode.SelectedIndex = address != null || config.mode == "Remote" ? 1 : 0;
@@ -315,6 +319,7 @@ class ScrcpyTray : Form
     public class Settings
     {
         public WindowGeometry window { get; set; }
+        public bool screenoff { get; set; }
         public string scrcpypath { get; set; }
         public string mode { get; set; }
         public string target { get; set; }
@@ -332,11 +337,13 @@ class ScrcpyTray : Form
 
     static void SaveConfig(Settings config)
     {
-        if (!File.Exists(ConfigPath) && config.mode == "USB" && config.target == "" && config.scrcpypath == null && config.window == null)
+        if (!File.Exists(ConfigPath) && config.mode == "USB" && config.target == "" && config.scrcpypath == null && config.window == null && !config.screenoff)
             return;
         var values = new System.Collections.Generic.Dictionary<string, object>();
         values["mode"] = config.mode;
         values["target"] = config.target;
+        if (config.screenoff)
+            values["screenoff"] = true;
         if (config.scrcpypath != null)
             values["scrcpypath"] = config.scrcpypath;
         if (config.window != null)
@@ -374,6 +381,7 @@ class ScrcpyTray : Form
     {
         bool edit=!busy && !monitoring;
         browse.Enabled = resetPath.Enabled = edit;
+        screenOff.Enabled = edit;
         mode.Enabled=edit;
         target.Enabled=pairing.Enabled=pin.Enabled=pair.Enabled=edit && mode.SelectedIndex==1;
         toggle.Enabled=monitoring || !busy;
@@ -395,6 +403,7 @@ class ScrcpyTray : Form
             {
                 window = config.window,
                 scrcpypath = customPath,
+                screenoff = screenOff.Checked,
                 mode = mode.SelectedIndex == 1 ? "Remote" : "USB",
                 target = target.Text.Trim()
             };
@@ -470,6 +479,8 @@ class ScrcpyTray : Form
             if(serial!=null)
             {
                 string args = "-s \"" + serial + "\"" + WindowArguments(config.window);
+                if (config.screenoff)
+                    args += " --turn-screen-off";
                 StopWindowHook();
                 using (var process = Process.Start(Tool("scrcpy.exe", args)))
                 {
