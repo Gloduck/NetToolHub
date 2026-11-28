@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -21,7 +21,7 @@ class NodeBench : Form
            stop = new Button { Text = "停止", Enabled = false };
     Label status = new Label { AutoSize = true, Text = "就绪 · 不会切换当前代理" };
     DataGridView grid = new DataGridView { Dock = DockStyle.Fill, ReadOnly = true, AllowUserToAddRows = false,
-                                           AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill };
+                                           AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.DisplayedCells };
     NumericUpDown sampleMiB = new NumericUpDown { Minimum = 1, Maximum = 64, Value = 1, Width = 52 };
     NumericUpDown parallel = new NumericUpDown { Minimum = 1, Maximum = 16, Value = 3, Width = 48 };
     TextBox subscription = new TextBox { Width = 380 };
@@ -35,7 +35,7 @@ class NodeBench : Form
     byte[] snapshot;
     CancellationTokenSource run;
     static readonly string[] Targets = { "https://www.gstatic.com/generate_204",
-                                         "https://www.msftconnecttest.com/connecttest.txt",
+                                         "http://www.msftconnecttest.com/connecttest.txt",
                                          "https://www.cloudflare.com/cdn-cgi/trace" };
     [STAThread]
     static void Main()
@@ -105,8 +105,10 @@ class NodeBench : Form
             box.TextChanged += (s, e) => InvalidateNodes();
         sourceMode.SelectedIndexChanged += (s, e) => InvalidateNodes();
         InvalidateNodes();
-        foreach (var s in new[] { "节点", "成功 / 6", "延迟 ms", "波动 ms", "下载 Mbps", "评分", "延迟诊断" })
+        foreach (var s in new[] { "节点", "连通性", "通过站点", "请求失败率", "超时次数", "中位延迟 ms", "最慢 ms", "同站抖动 ms", "下载 Mbps", "评分", "探测诊断" })
             grid.Columns.Add(s, s);
+        grid.Columns["探测诊断"].MinimumWidth = 120;
+        grid.Columns["探测诊断"].AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
         quick.Click += async (s, e) => await Start(false);
         full.Click += async (s, e) => await Start(true);
         stop.Click += (s, e) => run.Cancel();
@@ -224,26 +226,37 @@ class NodeBench : Form
     {
         public string Name;
         public List<int> Times = new List<int>();
+        public int Attempts, Timeouts;
+        public int[] Hits = new int[Targets.Length];
+        int[] previous = new int[Targets.Length];
+        List<int> changes = new List<int>();
         public double? Speed;
+        public void Record(int site, int ms)
+        {
+            // 仅比较同一站点相邻两轮的成功请求，失败会截断这一对样本。
+            if (ms > 0)
+            {
+                Times.Add(ms);
+                Hits[site]++;
+                if (previous[site] > 0)
+                    changes.Add(Math.Abs(ms - previous[site]));
+            }
+            previous[site] = ms;
+        }
+        public double? Jitter { get { return changes.Count == 0 ? (double?)null : changes.Average(); } }
         public int Median
         {
             get {
                 return Times.Count == 0 ? 0 : (int)(((long)Times[(Times.Count - 1) / 2] + Times[Times.Count / 2]) / 2);
             }
         }
-        public int Spread
-        {
-            get {
-                return Times.Count < 2 ? 0 : Times.Last() - Times.First();
-            }
-        }
         public double Score(bool bandwidth)
         {
-            if (Times.Count == 0)
+            if (Times.Count == 0 || Times.Count != Attempts)
                 return 0;
-            return Math.Round((35 + 30 * 200.0 / (200 + Median) + 10 * 100.0 / (100 + Spread) +
+            return Math.Round((35 + 30 * 200.0 / (200 + Median) + 10 * 100.0 / (100 + Jitter.GetValueOrDefault()) +
                                (bandwidth ? 25 * Math.Min(1, Speed.GetValueOrDefault() / 100) : 0)) *
-                                  Times.Count / 6 * (bandwidth ? 1 : 100.0 / 75),
+                                  (bandwidth ? 1 : 100.0 / 75),
                               1);
         }
     }
@@ -381,9 +394,12 @@ class NodeBench : Form
                                             string path = (isolated ? "providers/proxies/local/" : "proxies/") +
                                                           Uri.EscapeDataString(r.Name) +
                                                           (isolated ? "/healthcheck" : "/delay");
-                                            for (int i = 0; i < 6; i++)
+                                            int rounds = bandwidth ? 5 : 2;
+                                            for (int i = 0; i < rounds * Targets.Length; i++)
                                             {
-                                                var target = new Uri(Targets[i % Targets.Length]);
+                                                int site = i % Targets.Length;
+                                                var target = new Uri(Targets[site]);
+                                                r.Attempts++;
                                                 try
                                                 {
                                                     using (var response = await h.GetAsync(
@@ -394,6 +410,9 @@ class NodeBench : Form
                                                         int code = (int)response.StatusCode;
                                                         if (!response.IsSuccessStatusCode)
                                                         {
+                                                            r.Record(site, 0);
+                                                            if (code == 504)
+                                                                r.Timeouts++;
                                                             errors.Add(target.Host + " HTTP " + code);
                                                             if (code == 400 || code == 401 || code == 403 ||
                                                                 code == 404 || code == 405)
@@ -413,9 +432,8 @@ class NodeBench : Form
                                                             apiError = true;
                                                             break;
                                                         }
-                                                        if (ms > 0)
-                                                            r.Times.Add(ms);
-                                                        else
+                                                        r.Record(site, ms);
+                                                        if (ms <= 0)
                                                             errors.Add(target.Host + " 无有效延迟");
                                                     }
                                                 }
@@ -428,6 +446,8 @@ class NodeBench : Form
                                                 catch (OperationCanceledException)
                                                 {
                                                     t.ThrowIfCancellationRequested();
+                                                    r.Record(site, 0);
+                                                    r.Timeouts++;
                                                     errors.Add(target.Host + " 请求超时");
                                                 }
                                                 catch (ArgumentException)
@@ -445,9 +465,14 @@ class NodeBench : Form
                                             }
                                             r.Times.Sort();
                                             int idx = grid.Rows.Add(
-                                                r.Name, apiError ? "接口异常" : r.Times.Count + " / 6",
+                                                r.Name, apiError ? "接口异常" : r.Times.Count == r.Attempts ? "通过" : "失败",
+                                                apiError ? "—" : r.Hits.Count(n => n == rounds) + "/" + Targets.Length,
+                                                apiError ? "—" : (1.0 - (double)r.Times.Count / r.Attempts).ToString("P0") +
+                                                    " (" + (r.Attempts - r.Times.Count) + "/" + r.Attempts + ")",
+                                                apiError ? "—" : r.Timeouts.ToString(),
                                                 r.Times.Count == 0 ? "—" : r.Median.ToString(),
-                                                r.Times.Count < 2 ? "—" : r.Spread.ToString(),
+                                                r.Times.Count == 0 ? "—" : r.Times.Last().ToString(),
+                                                r.Jitter.HasValue ? r.Jitter.Value.ToString("F1") : "—",
                                                 bandwidth ? "测速中" : "未测", null, string.Join("；", errors));
                                             var row = grid.Rows[idx];
                                             if (bandwidth)
@@ -474,15 +499,15 @@ class NodeBench : Form
                                                 {
                                                     t.ThrowIfCancellationRequested();
                                                 }
-                                                row.Cells[4].Value =
+                                                row.Cells["下载 Mbps"].Value =
                                                     r.Speed.HasValue ? r.Speed.Value.ToString("F2") : "失败";
                                             }
-                                            row.Cells[5].Value = apiError || (r.Times.Count == 0 && r.Speed.HasValue)
+                                            row.Cells["评分"].Value = apiError
                                                 ? (double ?) null: r.Score(bandwidth);
                                             status.Text = "已完成 " + (++done) + " / " + total;
                                         }
                                     }));
-                    grid.Sort(grid.Columns[5], System.ComponentModel.ListSortDirection.Descending);
+                    grid.Sort(grid.Columns["评分"], System.ComponentModel.ListSortDirection.Descending);
                     status.Text = "测速完成 · 已按评分排序";
                 }
             }
