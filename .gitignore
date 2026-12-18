@@ -6,5 +6,6 @@ env.txt
 *.pdb
 bin/
 obj/
+/output/
 .vs/
 ScrcpyTray.json
