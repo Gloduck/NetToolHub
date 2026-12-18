@@ -154,7 +154,57 @@ class Probe
 
     static string Show(uint mtu) { return mtu == 0 ? "无明确记录" : mtu.ToString(); }
 
-    public static string Run(bool manual)
+    public static readonly string ConfigPath = Path.Combine(Application.StartupPath, "BrowserPathMtu.json");
+    static readonly System.Web.Script.Serialization.JavaScriptSerializer json = new System.Web.Script.Serialization.JavaScriptSerializer();
+    public static string[] ReadTargets()
+    {
+        return File.Exists(ConfigPath) ? json.Deserialize<string[]>(File.ReadAllText(ConfigPath)) : new string[0];
+    }
+
+    public static void SaveTargets(string[] entries)
+    {
+        foreach (string entry in entries)
+        {
+            var kind = Uri.CheckHostName(entry);
+            if (kind != UriHostNameType.IPv4 && kind != UriHostNameType.Dns)
+                throw new ArgumentException("请输入 IPv4 或域名：" + entry);
+        }
+        File.WriteAllText(ConfigPath, json.Serialize(entries));
+    }
+
+    static string[] cachedNames;
+    static long resolveAfter;
+    static readonly Dictionary<IPAddress, string> pinned = new Dictionary<IPAddress, string>();
+    static readonly List<string> notices = new List<string>();
+
+    static void ResolveTargets(string[] names, long now, bool manual)
+    {
+        if (!manual && now < resolveAfter && cachedNames != null && names.SequenceEqual(cachedNames)) return;
+        cachedNames = names;
+        resolveAfter = now + 60000;
+        pinned.Clear();
+        notices.Clear();
+        foreach (string name in names)
+        {
+            IPAddress literal;
+            try
+            {
+                bool found = false;
+                foreach (var ip in IPAddress.TryParse(name, out literal) ? new[] { literal } : Dns.GetHostAddresses(name))
+                {
+                    var bytes = ip.GetAddressBytes();
+                    if (bytes.Length != 4 || IPAddress.IsLoopback(ip) || bytes[0] == 0 || bytes[0] >= 224
+                        || (bytes[0] == 198 && (bytes[1] == 18 || bytes[1] == 19))) continue;
+                    pinned[ip] = name;
+                    found = true;
+                }
+                if (!found) notices.Add(name + "：没有可探测的 IPv4（已跳过回环或保留地址）");
+            }
+            catch (System.Net.Sockets.SocketException ex) { notices.Add(name + "：" + ex.Message); }
+        }
+    }
+
+    public static string Run(bool manual, string[] names)
     {
         int version = System.Threading.Volatile.Read(ref generation);
         if (version != lastGeneration)
@@ -169,6 +219,8 @@ class Probe
             known.Remove(key);
 
         var active = new HashSet<IPAddress>(Targets());
+        ResolveTargets(names, now, manual);
+        active.UnionWith(pinned.Keys);
         var before = Snapshot();
         var current = new HashSet<ulong>();
         var candidates = new List<PathState>();
@@ -196,17 +248,22 @@ class Probe
             {
                 if (attempted && now - last < 60000) continue;
                 if (learned && mtu > 0 && mtu <= p.Mtu) continue;
-                if (!learned && attempted && previous.Contains(key)) continue;
+                if (pinned.ContainsKey(ip))
+                {
+                    if (mtu > 0 && mtu < 1500) continue;
+                }
+                else if (!learned && attempted && previous.Contains(key)) continue;
             }
             reason[key] = manual ? "手动" : learned ? "缓存缺失或升高" : "新连接";
+            if (pinned.ContainsKey(ip)) reason[key] = (manual ? "手动" : "自动") + " 固定目标";
             candidates.Add(p);
         }
-        var batch = candidates.OrderBy(p => previous.Contains(p.Key) ? 1 : 0)
-            .Take(manual ? int.MaxValue : 8).ToList();
+        var batch = candidates.Where(p => pinned.ContainsKey(p.Ip)).Concat(candidates.Where(p => !pinned.ContainsKey(p.Ip)).OrderBy(p => previous.Contains(p.Key) ? 1 : 0)
+            .Take(manual ? int.MaxValue : 8)).ToList();
         previous = current;
         foreach (var key in lastProbe.Where(x => !current.Contains(x.Key) && now - x.Value >= 60000).Select(x => x.Key).ToArray())
             lastProbe.Remove(key);
-        if (batch.Count == 0) return manual ? "当前没有可探测的浏览器目标。" : null;
+        if (batch.Count == 0) return manual ? (notices.Count == 0 ? "没有可探测的目标。" : string.Join(Environment.NewLine, notices)) : null;
 
         var large = new string[batch.Count];
         var small = new string[batch.Count];
@@ -219,7 +276,7 @@ class Probe
             }
         });
         var after = Snapshot();
-        var lines = new List<string>();
+        var lines = new List<string>(notices);
         for (int i = 0; i < batch.Count; i++)
         {
             var p = batch[i];
@@ -271,6 +328,31 @@ class MainWindow : Form
     static readonly string StartupLink = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.Startup), "BrowserPathMtuTray.lnk");
 
+    string[] targets = new string[0];
+
+    void EditTargets()
+    {
+        using (var dialog = new Form { Text = "固定关注目标（每行一个 IPv4 或域名）", ClientSize = new Size(380, 250), StartPosition = FormStartPosition.CenterParent })
+        using (var input = new TextBox { Multiline = true, ScrollBars = ScrollBars.Vertical, Dock = DockStyle.Fill, Lines = targets })
+        using (var save = new Button { Text = "保存", Dock = DockStyle.Bottom })
+        {
+            dialog.Controls.Add(input);
+            dialog.Controls.Add(save);
+            save.Click += (s, e) =>
+            {
+                try
+                {
+                    var names = input.Lines.Select(x => x.Trim()).Where(x => x.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                    Probe.SaveTargets(names);
+                    targets = names;
+                    dialog.Close();
+                }
+                catch (Exception ex) { MessageBox.Show(dialog, ex.Message); }
+            };
+            dialog.ShowDialog(this);
+        }
+    }
+
     public MainWindow(bool background)
     {
         Text = "浏览器 MTU 助手";
@@ -285,7 +367,13 @@ class MainWindow : Form
         run.SetBounds(16, 242, 100, 30);
         run.Click += (s, e) => RefreshPaths(true);
         startup.Text = "开机自启";
-        startup.SetBounds(136, 242, 280, 30);
+        startup.SetBounds(136, 242, 100, 30);
+        var edit = new Button { Text = "固定关注目标…" };
+        edit.SetBounds(260, 242, 148, 30);
+        edit.Click += (s, e) => EditTargets();
+        Controls.Add(edit);
+        try { targets = Probe.ReadTargets() ?? new string[0]; }
+        catch (Exception ex) { status.Text = "固定目标配置读取失败：" + ex.Message; }
         Controls.AddRange(new Control[] { status, run, startup });
         var note = new Label
         {
@@ -390,7 +478,7 @@ class MainWindow : Form
         try
         {
             string report =
-                await Task.Run(() => Probe.Run(manual));
+                await Task.Run(() => Probe.Run(manual, targets));
             if (report != null) status.Text = DateTime.Now.ToString("HH:mm:ss") + Environment.NewLine + report;
         }
         catch (Exception ex)
